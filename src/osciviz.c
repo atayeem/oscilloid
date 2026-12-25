@@ -1,12 +1,17 @@
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_log.h>
 #include <SDL3/SDL_render.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_stdinc.h>
 #include <corecrt_search.h>
+#include <math.h>
 #include <sndfile.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#define evenize(x) ((x) + (x)%2)
 
 int width = 480;
 int height = 360;
@@ -27,18 +32,23 @@ void print_format(SF_INFO sfinfo) {
     printf("Extension: .%s\n", major_info.extension);
 }
 
-void osci(SDL_Renderer *renderer, float *samples, long long beg, long long end) {
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-    SDL_RenderClear(renderer);
-    SDL_SetRenderDrawColor(renderer, 0, 255, 0, 255);
+/*
+Given the last played sample pair, the array of samples, it must render based on these factors:
+- Beam energy
+
+- Phosphor saturation energy
+- Phosphor decay coefficent
+  - These two imply maximum phosphor brightness
+
+Consider:
+- The pattern is a series of line segments, and their brightness is determined by
+  how quickly they are drawn, and how old they are. Technically, the beginning of
+  a line segment is darker than the end, but this is an effect too minor.
+- We can ignore rendering any line segments that would get rounded to 0 brightness.
+  This is why the for loop is backwards.
+*/
+void osci(SDL_Renderer *renderer, float *samples, long long last) {
     
-
-    for (long long i = beg; i < end - 1; i += 2) {
-        float x1 = width * 0.5 + samples[i] * width * 0.2;
-        float y1 = height * 0.5 - samples[i+1] * height * 0.2;
-
-        SDL_RenderPoint(renderer, x1, y1);
-    }
 }
 
 int main(void)
@@ -51,6 +61,7 @@ int main(void)
 
     SF_INFO sfinfo;
     const char *fname = "test.opus";
+    // const char *fname = "test2.wav";
 
     SNDFILE* sf = sf_open(fname, SFM_READ,  &sfinfo);
 
@@ -60,6 +71,12 @@ int main(void)
     }
     printf("Channels: %d\nFrames: %lld\nSamplerate: %d\nSections: %d\nSeekable: %d\n", sfinfo.channels, sfinfo.frames, sfinfo.samplerate, sfinfo.sections, sfinfo.seekable);
     print_format(sfinfo);
+
+    if (sfinfo.channels != 2) {
+        fprintf(stderr, "This audio file %s has %d channels instead of 2. I don't know what to do.", fname, sfinfo.channels);
+        sf_close(sf);
+        goto quit;
+    }
 
     float *audiodata = calloc(sfinfo.frames * sfinfo.channels, sizeof(float));
     sf_count_t amount_read = sf_read_float(sf, audiodata, sfinfo.frames * sfinfo.channels);
@@ -71,7 +88,7 @@ int main(void)
 
     // Create window
     SDL_Window *window = SDL_CreateWindow(
-        "Oscilloid",
+        "Osciviz",
         width, height,
         SDL_WINDOW_RESIZABLE
     );
@@ -100,16 +117,11 @@ int main(void)
         goto quit;
     }
 
-    SDL_PutAudioStreamData(
-        stream,
-        audiodata,
-        (int)(amount_read * sizeof(float))
-    );
-
+    long long amount_put = 882;
     if (!SDL_PutAudioStreamData(
         stream,
         audiodata,
-        (int)(amount_read * sizeof(float))
+        (int)(882 * sizeof(float))
     )) {
         SDL_Log("PutAudioStreamData: %s", SDL_GetError());
     }
@@ -121,7 +133,6 @@ int main(void)
         SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
     
     SDL_ResumeAudioStreamDevice(stream);
-    Uint64 start = SDL_GetTicksNS();
     
     if (!SDL_ResumeAudioStreamDevice(stream)) {
         SDL_Log("Resume failed: %s", SDL_GetError());
@@ -147,10 +158,24 @@ int main(void)
                 height = event.window.data2;
             }
         }
-        double elapsed_seconds = (SDL_GetTicksNS() - start) / 1e9;
-        long long buffer_position = (long long)(elapsed_seconds * sfinfo.samplerate);
 
-        osci(renderer, audiodata, SDL_max(buffer_position + buffer_position%2, 0), buffer_position + sixtieth);
+        int stream_available = SDL_GetAudioStreamAvailable(stream);
+
+        osci(renderer, audiodata, amount_put + sixtieth + stream_available);
+
+        if (stream_available < 2000 * (long long)sizeof(float)) {
+            if (!SDL_PutAudioStreamData(
+                stream,
+                audiodata + amount_put,
+                (int)(882 * 16 * sizeof(float))
+            )) {
+                SDL_Log("PutAudioStreamData: %s", SDL_GetError());
+            }
+            else {
+                amount_put += 882 * 16;
+            }
+        }
+
         SDL_RenderPresent(renderer);
         SDL_Delay(1000/60.0);
     }
