@@ -11,12 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define evenize(x) ((x) + (x)%2)
+#define evenize(x) ((x) - (x)%2)
+#define fourvenize(x) ((x) - (x)%4)
 
 int width = 480;
 int height = 360;
 
-void print_format(SF_INFO sfinfo) {
+static void print_format(SF_INFO sfinfo) {
     SF_FORMAT_INFO major_info;
     SF_FORMAT_INFO subtype_info;
 
@@ -32,23 +33,43 @@ void print_format(SF_INFO sfinfo) {
     printf("Extension: .%s\n", major_info.extension);
 }
 
+static float length(float x1, float y1, float x2, float y2) {
+    return sqrtf((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+}
+
 /*
 Given the last played sample pair, the array of samples, it must render based on these factors:
 - Beam energy
-
-- Phosphor saturation energy
-- Phosphor decay coefficent
-  - These two imply maximum phosphor brightness
-
-Consider:
-- The pattern is a series of line segments, and their brightness is determined by
-  how quickly they are drawn, and how old they are. Technically, the beginning of
-  a line segment is darker than the end, but this is an effect too minor.
-- We can ignore rendering any line segments that would get rounded to 0 brightness.
-  This is why the for loop is backwards.
+- Phosphor decay rate
 */
-void osci(SDL_Renderer *renderer, float *samples, long long last) {
-    
+static void osci(SDL_Renderer *renderer, float* samples, float* pos, int samplerate) {
+
+    SDL_SetRenderDrawColorFloat(renderer, 0.0, 0.0, 0.0, 1.0);
+    SDL_RenderClear(renderer);
+
+    float time_ago = 0.0;
+    const float timestep = 1.0/samplerate;
+
+    const float absorption_rate = 0.01;
+    const float decay_rate = 20;
+
+    const float sample_rate_adjustment = 44100.0 / samplerate;
+
+    while (pos > samples) {
+        float len = length(pos[0], pos[1], pos[2], pos[3]);
+
+        float brightness = (1.0 - expf(- absorption_rate / len)) * expf(-decay_rate * time_ago) * sample_rate_adjustment;
+
+        if (brightness < 0.5 / 255.0) 
+            break;
+
+        SDL_SetRenderDrawColorFloat(renderer, 0.0, 1.0, 0.0, brightness);
+        SDL_RenderLine(renderer, width * pos[0] * 0.2 + width/2.0, height * pos[1] * 0.2 + height/2.0, width * pos[2] * 0.2 + width/2.0, height * pos[3] * 0.2 + height/2.0);
+
+
+        time_ago += timestep;
+        pos -= 2;
+    }
 }
 
 int main(void)
@@ -146,8 +167,9 @@ int main(void)
     SDL_Event event;
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, NULL);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    double sync = SDL_GetTicksNS() / 1e9;
     
-    const long long sixtieth = (long long)(1/60.0 * sfinfo.samplerate);
     while (running) {
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT)
@@ -161,20 +183,22 @@ int main(void)
 
         int stream_available = SDL_GetAudioStreamAvailable(stream);
 
-        osci(renderer, audiodata, amount_put + sixtieth + stream_available);
-
-        if (stream_available < 2000 * (long long)sizeof(float)) {
+        if (stream_available < 4000 * (long long)sizeof(float)) {
             if (!SDL_PutAudioStreamData(
                 stream,
                 audiodata + amount_put,
-                (int)(882 * 16 * sizeof(float))
+                (int)(882 * 8 * sizeof(float))
             )) {
                 SDL_Log("PutAudioStreamData: %s", SDL_GetError());
             }
             else {
-                amount_put += 882 * 16;
+                amount_put += 882 * 8;
             }
+            sync = SDL_GetTicksNS() / 1e9;
         }
+
+        double sync2 = SDL_GetTicksNS() / 1e9 ;
+        osci(renderer, audiodata, audiodata + fourvenize(amount_put + (long long)((sync2 - sync) * sfinfo.samplerate)), sfinfo.samplerate);
 
         SDL_RenderPresent(renderer);
         SDL_Delay(1000/60.0);
